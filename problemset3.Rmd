@@ -1,0 +1,528 @@
+---
+title: "PLSC 508 Problem Set 3: Is Respect for Human Rights Contagious Through IGO Networks?"
+author: "Yasin Shafi"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    number_sections: true
+    fig_caption: true
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+---
+
+```{r setup, include = FALSE, cache = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.pos = "H", cache = TRUE, autodep = TRUE)
+suppressPackageStartupMessages({ library(sna); library(countrycode) })
+options(knitr.kable.NA = "")
+set.seed(123)
+
+N_SPLIT <- 1000          # random splits in the split-halves test
+YEAR    <- 1998          # main cross-section (see Section 3.1)
+K_IGO   <- 10            # strongest IGO partners kept in the main weight matrix
+
+kab <- function(x, cap, align = NULL)
+  knitr::kable(x, format = "latex", booktabs = TRUE, caption = cap, position = "H",
+               align = align, row.names = FALSE, linesep = "", escape = TRUE)
+f2 <- function(x) formatC(round(x, 2) + 0, format = "f", digits = 2)   # + 0 avoids "-0.00"
+f3 <- function(x) formatC(round(x, 3) + 0, format = "f", digits = 3)
+stars <- function(p) ifelse(p < .01, "**", ifelse(p < .05, "*", ""))
+pf <- function(p) ifelse(p < .001, "p < .001", paste("p =", formatC(p, format = "f", digits = 3)))
+```
+
+# Data
+
+**Source.** Greenhill, Brian. 2010. "The Company You Keep: International Socialization and the Diffusion of Human Rights Norms." *International Studies Quarterly* 54(1): 127–145. Replication data: Harvard Dataverse, <https://doi.org/10.7910/DVN/40FMWG>.
+
+Greenhill argues that states learn human-rights norms from the states they meet in intergovernmental organizations (IGOs). His key variable, "IGO context," is built in two steps. For each IGO a state belongs to, take the average human-rights score of the other members. Then average these IGO-level values across all of the state's IGOs. Each IGO counts equally, whatever its size. The archive gives this variable as one precomputed column. It does not include the network.
+
+**Data used here.**
+
+- **Outcome:** the CIRI physical integrity rights index (`physint`). It adds four items: torture, extrajudicial killing, political imprisonment and disappearance. Each item is scored 0 (frequent), 1 (occasional) or 2 (none), so the index runs from 0 to 8. A score of 0 to 2 means these abuses are widespread. A score of 7 or 8 means they are rare. It is observed yearly from 1981 to 2004.
+- **Node covariates** (from Greenhill, lagged one year): Polity score, log GDP per capita, trade openness, civil war, and regime durability.
+- **Network 1, shared IGOs:** Correlates of War IGO data, version 3 (Pevehouse et al. 2020), country-year file. I count the IGOs in which both states are full members.
+- **Network 2, land contiguity:** Correlates of War Direct Contiguity data, version 3.2 (Stinnett et al. 2002), directed dyad-year file, land borders only (type 1).
+
+```{r data}
+## ---- Read the three sources ------------------------------------------------
+gw   <- read.csv("data/greenhill_isq_2010.csv")
+igo  <- read.csv("data/state_year_formatv3.csv")
+cont <- read.csv("data/contdird.csv")
+
+## ---- Crosswalk: Greenhill country names -> COW state codes -----------------
+cn <- unique(gw$country)
+cc <- suppressWarnings(countrycode(cn, "country.name", "cown"))
+gw$ccode <- cc[match(gw$country, cn)]
+gw$ccode[gw$country == "Germany, West"] <- 260     # countrycode maps it to 255
+n_rows_raw   <- nrow(read.csv("data/greenhill_isq_2010.csv"))
+dropped_terr <- sort(unique(gw$country[is.na(gw$ccode)]))
+terr_with_y  <- sum(!is.na(gw$physint[is.na(gw$ccode)]))
+gw <- gw[!is.na(gw$ccode), ]
+
+## ---- Duplicate country-years -------------------------------------------------
+## Duplicate country-years (USSR/Russia, two Yugoslavia labels): the outcome is the same,
+## but covariates are filled in on only one of the two rows. Keep the more complete row.
+gw$n_miss <- rowSums(is.na(gw[, c("physint", "gdp", "polity2", "trade", "civwar", "durable", "IGOc")]))
+gw <- gw[order(gw$ccode, gw$year, gw$n_miss), ]
+n_dup <- sum(duplicated(gw[, c("ccode", "year")]))
+gw <- gw[!duplicated(gw[, c("ccode", "year")]), ]
+
+## ---- One-year lags, as in Greenhill's models -------------------------------
+gw <- gw[order(gw$ccode, gw$year), ]
+lag1 <- function(x) ave(x, gw$ccode, FUN = function(v) c(NA, head(v, -1)))
+gw$loggdp <- log(gw$gdp)
+for (v in c("physint", "polity2", "loggdp", "trade", "civwar", "durable"))
+  gw[[paste0(v, "_l1")]] <- lag1(gw[[v]])
+
+## ---- Network builders ------------------------------------------------------
+## Shared IGOs: number of IGOs in which both states are full members (code 1)
+igo_S <- function(yr) {
+  m <- igo[igo$year == yr, ]
+  M <- (as.matrix(m[, -(1:3)]) == 1) * 1; M[is.na(M)] <- 0
+  S <- M %*% t(M); diag(S) <- 0
+  dimnames(S) <- list(m$ccode, m$ccode); S
+}
+## Greenhill's IGO context as a weight matrix: W_ij = (1 / n_i) * sum over IGOs k shared
+## by i and j of 1 / (size_k - 1), where n_i is the number of IGOs i belongs to.
+## W %*% y averages, over i's IGOs, the mean score of i's fellow members. Rows sum to 1.
+igo_ctx_W <- function(yr, ids) {
+  m <- igo[igo$year == yr, ]
+  M <- (as.matrix(m[, -(1:3)]) == 1) * 1; M[is.na(M)] <- 0
+  rownames(M) <- m$ccode
+  M <- M[ids, , drop = FALSE]; M <- M[, colSums(M) >= 2, drop = FALSE]
+  A <- M %*% diag(1 / (colSums(M) - 1)) %*% t(M); diag(A) <- 0
+  A <- A / rowSums(M); dimnames(A) <- list(ids, ids); A
+}
+## Land contiguity (COW type 1)
+cont_A <- function(yr, ids) {
+  A <- matrix(0, length(ids), length(ids), dimnames = list(ids, ids))
+  e <- cont[cont$year == yr & cont$conttype == 1 &
+            cont$state1no %in% ids & cont$state2no %in% ids, ]
+  A[cbind(as.character(e$state1no), as.character(e$state2no))] <- 1; A
+}
+## Keep each state's k strongest IGO partners (binary, directed)
+knn <- function(S, k) {
+  W <- S * 0
+  for (i in seq_len(nrow(S))) W[i, order(S[i, ], decreasing = TRUE)[1:k]] <- 1
+  diag(W) <- 0; W
+}
+## Row-normalization; rows of zeros (isolates) stay zero
+rownorm <- function(W) { r <- rowSums(W); W[r > 0, ] <- W[r > 0, ] / r[r > 0]; W }
+```
+
+```{r validate}
+## ---- Validation: rebuild Greenhill's IGO context from the COW v3 network ---
+val <- do.call(rbind, lapply(1981:2000, function(yr) {
+  g <- gw[gw$year == yr, ]
+  y <- setNames(g$physint, g$ccode)
+  ids <- intersect(as.character(igo$ccode[igo$year == yr]), names(y)[!is.na(y)])
+  W <- igo_ctx_W(yr, ids)
+  data.frame(year = yr, ccode = ids,
+             rebuilt = as.vector(W %*% y[ids]),
+             greenhill = g$IGOc[match(as.numeric(ids), g$ccode)])
+}))
+val <- val[complete.cases(val), ]
+y_sd_yr <- mean(with(gw[gw$year %in% 1981:2000, ], tapply(physint, year, sd, na.rm = TRUE)))
+val_r <- tapply(seq_len(nrow(val)), val$year,
+                function(i) cor(val$rebuilt[i], val$greenhill[i]))
+```
+
+**Rebuilding the network.** Before using the rebuilt IGO network, I check that it reproduces Greenhill's variable. For each year I compute his two-step IGO context from the COW version 3 membership data and compare it with his published column. The correlation is between `r f3(min(val_r))` and `r f3(max(val_r))` in every year from 1981 to 2000 (Figure 1). The points sit on the 45-degree line, so the rebuilt network reproduces his measure. The few small gaps likely come from his use of version 2.1 of the IGO data, which codes some memberships differently. His column ends in 2000; the rebuilt network covers every year to 2004.
+
+Greenhill's variable varies less than the outcome itself. Within a single year its standard deviation across states is about `r f2(mean(tapply(val$greenhill, val$year, sd)))` points on the 0–8 scale, compared with about `r f2(y_sd_yr)` for the outcome. Large global IGOs include almost every state, so they give every member a similar context. The variation comes mostly from smaller regional and issue-specific IGOs.
+
+```{r fig-validate, fig.width = 4.5, fig.height = 4, fig.cap = "IGO context rebuilt from COW IGO version 3 against Greenhill's published IGO context, all country-years 1981 to 2000. The red line is the 45-degree line."}
+par(mar = c(4, 4, 1, 1))
+plot(val$greenhill, val$rebuilt, pch = 16, cex = 0.4, col = adjustcolor("grey20", 0.4),
+     xlab = "Greenhill's IGO context", ylab = "Rebuilt IGO context")
+abline(0, 1, col = "firebrick", lwd = 1.5)
+```
+
+**Sample restrictions and missing data.**
+
+```{r sample}
+v_main <- c("polity2_l1", "loggdp_l1", "trade_l1", "civwar_l1", "durable_l1")
+cs <- gw[gw$year == YEAR, ]
+cs_all <- sum(!is.na(cs$physint))
+cs <- cs[complete.cases(cs[, c("physint", v_main)]), ]
+
+yrs <- 1981:2004
+p <- gw[gw$year %in% yrs, c("ccode", "year", "physint")]
+Yall <- tapply(p$physint, list(p$ccode, p$year), function(z) z[1])
+Ybal <- Yall[rowSums(!is.na(Yall)) == length(yrs), ]
+Y20  <- Yall[rowSums(!is.na(Yall)) >= 20, ]
+
+war_last <- max(gw$year[!is.na(gw$civwar) & gw$civwar == 1])
+
+samp <- data.frame(
+  Step = c("Greenhill archive (country-years, 1980-2004)",
+           "Territories without a COW code dropped",
+           "Duplicate country-years dropped",
+           sprintf("Cross-section %d: states with an outcome", YEAR),
+           sprintf("Cross-section %d: complete covariates", YEAR),
+           "Split-halves panel: outcome in all 24 years",
+           "Split-halves robustness: outcome in 20+ years"),
+  N = c(n_rows_raw, length(dropped_terr), n_dup, cs_all, nrow(cs), nrow(Ybal), nrow(Y20)))
+kab(samp, "Sample construction", "lr")
+```
+
+- **Territories.** `r length(dropped_terr)` non-sovereign territories (Puerto Rico, Hong Kong and others) have no Correlates of War code. None has a human-rights score (`r terr_with_y` scored rows), so dropping them loses no outcome data.
+- **Country codes.** Automatic matching codes West Germany as unified Germany. I recode it to 260. The USSR and Russia, and the two Yugoslavia labels, each map to one country code, so those country-years appear twice. The two rows have the same human-rights score, but the covariates are split between them. The "Soviet Union" row holds the covariates up to 1991 and the "Russia" row holds them from 1992. The two Yugoslavia labels split the same way around the break-up. For each country-year I keep the row with fewer missing values. This keeps Serbia and Montenegro in the 1990s samples.
+- **War data.** In the archive, civil war is never coded 1 after `r war_last`; later years are zeros. This is why the main cross-section is `r YEAR`, whose one-year lags fall in `r YEAR - 1`. International war is dropped because no state in the cross-section had one in `r YEAR - 1`.
+- **Missing covariates.** I use complete cases. In `r YEAR`, `r cs_all - nrow(cs)` of `r cs_all` states with an outcome lack at least one covariate, mostly GDP or trade.
+
+# Causal question and diagram
+
+**Question.** Does a state's respect for physical integrity rights improve when the states it meets in IGOs respect those rights more? This is influence: the outcome of state $j$ at $t-1$ affects the outcome of state $i$ at $t$ through their shared IGOs.
+
+```{r fig-dag, fig.width = 7, fig.height = 4.6, fig.cap = "Causal diagram for state i and an IGO partner j. Solid black: influence. Blue: selection into ties. Grey dashed: unobserved common causes and common exposure. Conditioning on the tie A opens the path through the unobserved traits."}
+par(mar = c(0, 0, 0, 0))
+plot(NA, xlim = c(0, 10), ylim = c(0, 7), axes = FALSE, xlab = "", ylab = "")
+nd <- list(Yjl = c(2, 5.6), Yil = c(2, 1.4), Yi = c(8, 1.4), A = c(5, 3.5),
+           Xi = c(5, 0.35), Xj = c(5, 6.65), Ui = c(0.6, 3.5), Uj = c(9.4, 5.6), C = c(9.4, 3.5))
+lab <- c(Yjl = "Y[j*','*t-1]", Yil = "Y[i*','*t-1]", Yi = "Y[i*','*t]", A = "A[ij*','*t-1]",
+         Xi = "X[i]", Xj = "X[j]", Ui = "U[i]", Uj = "U[j]", C = "C[t]")
+ar <- function(a, b, col = "black", lty = 1, lwd = 1.6, cut = 0.42) {
+  p <- nd[[a]]; q <- nd[[b]]; d <- q - p; L <- sqrt(sum(d^2)); s <- cut / L
+  arrows(p[1] + d[1] * s, p[2] + d[2] * s, q[1] - d[1] * s, q[2] - d[2] * s,
+         length = 0.08, col = col, lty = lty, lwd = lwd)
+}
+blue <- "#0072B2"; grey <- "grey55"
+## influence Y_j,t-1 -> Y_i,t drawn as a curve so it does not run through A
+cx <- c(2.4, 6.2, 7.9); cy <- c(5.85, 5.0, 1.85)
+xspline(cx, cy, shape = c(0, 1, 0), lwd = 2.4)
+arrows(7.92, 2.05, 7.97, 1.85, length = 0.08, lwd = 2.4)
+ar("A", "Yi", lwd = 2.4); ar("Yil", "Yi")
+ar("Xi", "A", blue); ar("Xj", "A", blue); ar("Yil", "A", blue); ar("Yjl", "A", blue)
+ar("Ui", "A", blue, 2); ar("Uj", "A", blue, 2)
+ar("Ui", "Yil", grey, 2); ar("Ui", "Yi", grey, 2); ar("Uj", "Yjl", grey, 2)
+ar("C", "Yi", grey, 2); ar("C", "Yjl", grey, 2); ar("C", "A", grey, 2)
+ar("Xi", "Yi"); ar("Xj", "Yjl")
+for (k in names(nd)) {
+  latent <- k %in% c("Ui", "Uj", "C")
+  symbols(nd[[k]][1], nd[[k]][2], circles = 0.42, inches = FALSE, add = TRUE,
+          bg = ifelse(latent, "grey92", "white"), fg = ifelse(latent, grey, "black"),
+          lty = ifelse(latent, 2, 1))
+  text(nd[[k]][1], nd[[k]][2], parse(text = lab[k]), cex = 0.9)
+}
+text(5.6, 5.55, "influence", cex = 0.75, font = 3)
+text(3.1, 4.4, "selection", cex = 0.75, font = 3, col = blue)
+```
+
+**Nodes.**
+
+- $Y_{i,t}$, $Y_{j,t-1}$: physical integrity scores. The arrow $Y_{j,t-1} \to Y_{i,t}$, carried by the tie $A_{ij,t-1}$, is the influence effect.
+- $A_{ij,t-1}$: the IGO tie between $i$ and $j$.
+- $X_i, X_j$: measured traits (democracy, income, trade, war, durability).
+- $U_i, U_j$: unmeasured traits, such as elite commitment to liberal norms, legal tradition, region and colonial history.
+- $C_t$: common exposure, such as the end of the Cold War, the global spread of human-rights advocacy, and aid conditionality.
+
+**Selection into ties (homophily).** States choose their IGOs. Democracies and rich states join more IGOs and join the same ones. States with good records may be admitted to bodies like the Council of Europe, while abusers are kept out. So $X$, $U$ and past outcomes all cause ties. If ties form among similar states, their outcomes will be correlated with no influence at all.
+
+**Common exposure.** A global shock $C_t$ can move every state's score and also drive a wave of IGO creation and accession. That produces correlation over time between partners without influence.
+
+**What identification requires.** To read the network effect as influence, three things must hold:
+
+1. Conditional on $X$, nothing else causes both the tie and the outcome. That is, there are no $U$ arrows into both $A$ and $Y$. With the data available, this is not plausible: regime ideology, legal culture and region are all unmeasured.
+2. Common shocks are absorbed, for example by year effects in a panel or by comparing within one cross-section.
+3. The weight matrix is the true channel of influence.
+
+Shalizi and Thomas (2011) show the core problem. The tie $A$ is a collider on the path $Y_{j,t-1} \leftarrow U_j \rightarrow A \leftarrow U_i \rightarrow Y_{i,t}$. In plain terms: suppose two states join the same regional bodies because both have liberal elites. If we look only at pairs that share IGOs, we are looking at pairs that are similar in this hidden way. Their records will then move together even if neither affects the other. Every model that uses the observed network does this when $U$ is unmeasured.
+
+**Confounders these data cannot measure.**
+
+- Elite and leader commitment to liberal norms.
+- Legal tradition and judicial independence.
+- Shared colonial history and language, beyond what Greenhill's controls capture.
+- Pressure from the same outside patrons, such as aid donors or a regional power.
+- Domestic civil-society strength, which can push a state both to join IGOs and to reduce abuse.
+
+So the network models below can at best show an association through a given network. The split-halves test avoids conditioning on $A$.
+
+# Network autocorrelation models
+
+## Specification
+
+I fit three models to the cross-section for `r YEAR` ($n$ = `r nrow(cs)`), with covariates lagged one year:
+
+- **OLS:** $y = X\beta + \varepsilon$, with no network dependence.
+- **Network effects model:** $y = \rho W y + X\beta + \varepsilon$. A state's score depends on its partners' current scores.
+- **Network disturbances model:** $y = X\beta + u$, with $u = \lambda W u + \varepsilon$. The network carries correlated shocks, not influence.
+
+Both network models are estimated by maximum likelihood with `sna::lnam`.
+
+**Time period.** The year `r YEAR` is the last cross-section with valid war data (Section 1). It also follows the post-Cold War wave of IGO accession, so the network is close to its modern form. Figure 3 repeats the models for every year from 1982 to 1998.
+
+**Weight matrices.** The weight matrix should match the theory of transmission. I consider three:
+
+1. **Greenhill's weighting:** $W_{ij} = \frac{1}{n_i}\sum_{k} \frac{1}{m_k - 1}$, summing over the IGOs $k$ that $i$ and $j$ share, where $n_i$ is the number of IGOs $i$ belongs to and $m_k$ is the number of members of IGO $k$. $Wy$ is his "IGO context," computed among the states in the sample. Fellow members of small IGOs get more weight than fellow members of large ones.
+2. **Strongest IGO partners (main):** a tie from $i$ to each of the `r K_IGO` states with which $i$ shares the most IGOs. Socialization should work most strongly between a state and its closest institutional partners, the states it meets in the most settings. Ties at the tenth place are broken by country code.
+3. **Land contiguity (alternative):** states sharing a land border. This is the classic channel in the diffusion literature and is geographic, not institutional.
+
+**Normalization.** I row-normalize every matrix, so $Wy$ is a weighted average of partners' scores. This matches Greenhill's definition, keeps $Wy$ on the 0–8 scale, and bounds $\rho$ below 1. Without it, states in many IGOs would get much larger network terms simply for being well connected. States with no land neighbours keep a row of zeros.
+
+```{r nam}
+## ---- Fit OLS, effects and disturbances models for one year and one W -------
+build_W <- function(type, yr, ids, k = K_IGO) {
+  switch(type,
+         greenhill = igo_ctx_W(yr, ids),
+         knn       = rownorm(knn(igo_S(yr)[ids, ids], k)),
+         contig    = rownorm(cont_A(yr, as.numeric(ids))))
+}
+fit_nam <- function(yr, type, k = K_IGO, vars = v_main) {
+  x <- gw[gw$year == yr, ]; x <- x[complete.cases(x[, c("physint", vars)]), ]
+  ids <- as.character(x$ccode); W <- build_W(type, yr, ids, k)
+  X <- cbind(`(Intercept)` = 1, as.matrix(x[, vars])); y <- x$physint
+  list(n = nrow(x), W = W, y = y, X = X,
+       ols = lm(y ~ X - 1), eff = lnam(y, X, W1 = W), dis = lnam(y, X, W2 = W))
+}
+main <- fit_nam(YEAR, "knn")
+
+## ---- Table: coefficients across the three models ---------------------------
+cell <- function(b, se) { p <- 2 * pnorm(-abs(b / se)); sprintf("%s%s (%s)", f2(b), stars(p), f2(se)) }
+so <- summary(main$ols)$coefficients
+nm <- c("Intercept", "Polity (t-1)", "Log GDP pc (t-1)", "Trade openness (t-1)",
+        "Civil war (t-1)", "Regime durability (t-1)")
+aic_lnam <- function(m) -2 * m$lnlik.model + 2 * (length(m$beta) + 2)
+nam_tab <- data.frame(
+  Term = c(nm, "rho (network effect)", "lambda (network disturbance)", "Log-likelihood", "AIC"),
+  OLS = c(cell(so[, 1], so[, 2]), "", "", f2(as.numeric(logLik(main$ols))), f2(AIC(main$ols))),
+  `Network effects` = c(cell(main$eff$beta, main$eff$beta.se), cell(main$eff$rho1, main$eff$rho1.se), "",
+                        f2(main$eff$lnlik.model), f2(aic_lnam(main$eff))),
+  `Network disturbances` = c(cell(main$dis$beta, main$dis$beta.se), "", cell(main$dis$rho2, main$dis$rho2.se),
+                             f2(main$dis$lnlik.model), f2(aic_lnam(main$dis))),
+  check.names = FALSE)
+kab(nam_tab, sprintf("Models for %d, W = %d strongest IGO partners, row-normalized (standard errors in parentheses; * p < .05, ** p < .01)", YEAR, K_IGO), "lrrr")
+```
+
+```{r nam-nums}
+z  <- function(b, se) 2 * pnorm(-abs(b / se))
+rho  <- main$eff$rho1; rho_se <- main$eff$rho1.se
+lam  <- main$dis$rho2; lam_se <- main$dis$rho2.se
+ci   <- function(b, se) sprintf("[%s, %s]", f2(b - 1.96 * se), f2(b + 1.96 * se))
+## Long-run multiplier for a covariate in the effects model (row-normalized W)
+mult <- mean(rowSums(solve(diag(main$n) - rho * main$W)))
+## Quantities for interpretation
+ybar <- mean(main$y); ysd <- sd(main$y)
+wy   <- as.vector(main$W %*% main$y); wq <- quantile(wy, c(.25, .75))
+b_ols <- so[, 1]
+```
+
+**Results.**
+
+In `r YEAR` the average state in the sample scores `r f2(ybar)` on the 0–8 index, with a standard deviation of `r f2(ysd)`.
+
+- **Network effect.** $\hat\rho$ = `r f2(rho)` (SE `r f2(rho_se)`, 95% CI `r ci(rho, rho_se)`, `r pf(z(rho, rho_se))`). A one-point higher average score among a state's ten closest IGO partners goes with a `r f2(rho)`-point higher score for the state, holding its own traits fixed. To give a sense of size: the partners' average is `r f2(wq[1])` for a state at the 25th percentile and `r f2(wq[2])` at the 75th. Moving from one to the other goes with a `r f2(rho * diff(wq))`-point difference in the state's own score. That is about `r round(100 * rho * diff(wq) / ysd)` percent of a standard deviation.
+- **Network disturbance.** $\hat\lambda$ = `r f2(lam)` (SE `r f2(lam_se)`, 95% CI `r ci(lam, lam_se)`). Unexplained parts of human-rights records are also correlated among IGO partners. The disturbances model fits slightly better than the effects model (AIC `r f2(aic_lnam(main$dis))` vs. `r f2(aic_lnam(main$eff))`), and both fit better than OLS (`r f2(AIC(main$ols))`). So the data show dependence among IGO partners, but they do not favour influence over correlated shocks or shared unmeasured traits. This is the homophily problem from Section 2.
+- **Covariates.** Democracy, trade openness and civil war keep their size and significance across the three models. In the OLS model, moving from a full autocracy (Polity $-10$) to a full democracy (Polity $+10$) goes with a `r f2(20 * b_ols[2])`-point better score. A civil war in the previous year goes with a score about `r f2(abs(b_ols[5]))` points lower. Fifty more percentage points of trade openness go with a `r f2(50 * b_ols[4])`-point better score. Income changes most: it is `r f2(so[3, 1])` in OLS but `r f2(main$eff$beta[3])` in the effects model and no longer significant. Rich states' closest IGO partners tend to be rich and rights-respecting too, so part of the income association likely moves to the network term. In the effects model each $\beta$ is a direct effect only. With the network feedback, the average total effect is about `r f2(mult)` times $\beta$.
+- **Uncertainty.** Covariate standard errors are similar across the three models. The network parameters are clearly above zero, but their 95% intervals are wide. The interval for $\rho$ runs from `r f2(rho - 1.96 * rho_se)` to `r f2(rho + 1.96 * rho_se)`. The lower end implies a small network association and the upper end a large one, so the data do not pin down its size.
+
+## Sensitivity to the weight matrix
+
+```{r sens}
+## ---- Alternative weight matrices and specifications, same year -------------
+sens_spec <- list(
+  list(lab = "Greenhill's IGO context (all IGOs)", type = "greenhill", k = K_IGO, v = v_main),
+  list(lab = sprintf("%d strongest IGO partners (main)", K_IGO), type = "knn", k = K_IGO, v = v_main),
+  list(lab = "5 strongest IGO partners", type = "knn", k = 5, v = v_main),
+  list(lab = "20 strongest IGO partners", type = "knn", k = 20, v = v_main),
+  list(lab = "Land contiguity", type = "contig", k = K_IGO, v = v_main),
+  list(lab = sprintf("%d strongest IGO partners + lagged outcome", K_IGO), type = "knn", k = K_IGO,
+       v = c(v_main, "physint_l1")),
+  list(lab = "Land contiguity + lagged outcome", type = "contig", k = K_IGO, v = c(v_main, "physint_l1")))
+sens <- lapply(sens_spec, function(s) {
+  f <- fit_nam(YEAR, s$type, s$k, s$v)
+  c(lab = s$lab, sdWy = sd(as.vector(f$W %*% f$y)),
+    rho = unname(f$eff$rho1), rho_se = unname(f$eff$rho1.se),
+    lam = unname(f$dis$rho2), lam_se = unname(f$dis$rho2.se))
+})
+sens_df <- as.data.frame(do.call(rbind, sens), stringsAsFactors = FALSE)
+for (k in 2:6) sens_df[[k]] <- as.numeric(sens_df[[k]])
+lam_ok <- sens_df$lam < 1        # with a row-normalized W, valid values are below 1
+sens_tab <- data.frame(`Weight matrix` = sens_df$lab, `SD of Wy` = f2(sens_df$sdWy),
+  rho = cell(sens_df$rho, sens_df$rho_se),
+  lambda = ifelse(lam_ok, cell(sens_df$lam, sens_df$lam_se), "not estimable"), check.names = FALSE)
+kab(sens_tab, sprintf("Network parameters under alternative weight matrices, %d (standard errors in parentheses)", YEAR), "lrrr")
+```
+
+```{r years}
+## ---- Network parameters in every year, for the two substantive W ----------
+yr_set <- 1982:1998
+by_year <- do.call(rbind, lapply(c("greenhill", "knn", "contig"), function(tp) do.call(rbind, lapply(yr_set, function(yr) {
+  f <- fit_nam(yr, tp)
+  data.frame(type = tp, year = yr, n = f$n, rho = unname(f$eff$rho1), rho_se = unname(f$eff$rho1.se),
+             lam = unname(f$dis$rho2), lam_se = unname(f$dis$rho2.se))
+}))))
+share_sig <- tapply(by_year$rho - 1.96 * by_year$rho_se > 0, by_year$type, mean)
+lam_gt_rho <- with(by_year[by_year$type == "knn", ], mean(lam > rho))
+n_isol <- sum(rowSums(fit_nam(YEAR, "contig")$W) == 0)
+rng_rho   <- tapply(by_year$rho, by_year$type, range)
+gh_sig     <- with(by_year[by_year$type == "greenhill", ], rho - 1.96 * rho_se > 0)
+gh_lam_bad <- with(by_year[by_year$type == "greenhill", ], lam >= 1)
+```
+
+```{r fig-years, fig.width = 7.5, fig.height = 3.4, fig.cap = "Estimated network effect (rho) by year, 1982 to 1998, with 95 percent confidence intervals. Left: Greenhill's IGO context. Middle: 10 strongest IGO partners. Right: land contiguity."}
+par(mfrow = c(1, 3), mar = c(4, 4, 2.5, 1))
+yl <- range(c(-0.4, 1.2, with(by_year, c(rho - 1.96 * rho_se, rho + 1.96 * rho_se))))
+for (tp in c("greenhill", "knn", "contig")) {
+  d <- by_year[by_year$type == tp, ]
+  plot(d$year, d$rho, ylim = yl, pch = 19, xlab = "Year", ylab = expression(hat(rho)),
+       main = c(greenhill = "Greenhill's IGO context", knn = "10 strongest IGO partners",
+                contig = "Land contiguity")[tp], cex.main = 0.9)
+  segments(d$year, d$rho - 1.96 * d$rho_se, d$year, d$rho + 1.96 * d$rho_se, col = "grey50")
+  abline(h = 0, lty = 2)
+}
+```
+
+**Results.**
+
+- **Greenhill's IGO context.** With his own weighting, $\hat\rho$ = `r f2(sens_df$rho[1])` (SE `r f2(sens_df$rho_se[1])`) in `r YEAR`. The point estimate is larger than with the 10 closest partners, but it is less precise, because $Wy$ varies little across states (standard deviation `r f2(sens_df$sdWy[1])` points, against `r f2(sens_df$sdWy[2])` for the main matrix). Across 1982–1998 (Figure 3, left), $\hat\rho$ is positive in every year, between `r f2(rng_rho$greenhill[1])` and `r f2(rng_rho$greenhill[2])`, and its 95% interval excludes zero in `r sum(gh_sig)` of `r length(gh_sig)` years. The disturbances model does not work with this matrix. In `r sum(gh_lam_bad)` of `r length(gh_lam_bad)` years $\hat\lambda$ is above 1, which is outside the range a row-normalized $W$ allows, so Table 3 reports it as not estimable. With so little variation in $Wy$, the likelihood cannot tell correlated shocks apart from a shift in the overall level. So Greenhill's measure shows a positive network association, consistent with his paper, but it cannot be used to compare the effects and disturbances models.
+- **Strongest IGO partners.** $\hat\rho$ is positive for 5, 10 and 20 partners (Table 3). It is significant for 5 and 10 partners but not for 20 ($\hat\rho$ = `r f2(sens_df$rho[4])`, SE `r f2(sens_df$rho_se[4])`), as adding weaker partners dilutes the closest ties. Across 1982–1998 (Figure 3), the estimate is positive in every year, ranging from `r f2(rng_rho$knn[1])` to `r f2(rng_rho$knn[2])`. The 95% interval excludes zero in `r round(100 * share_sig["knn"])` percent of years. The sign is stable, but the size moves around from year to year. `r ifelse(lam_gt_rho == 1, "In every year", paste0("In ", round(100 * lam_gt_rho), " percent of years"))` the disturbance parameter $\hat\lambda$ is larger than $\hat\rho$. Shared shocks among IGO partners are at least as strong a pattern as partners' scores feeding into each other.
+- **Land contiguity.** $\hat\rho$ is small, between `r f2(rng_rho$contig[1])` and `r f2(rng_rho$contig[2])` across years, and rarely distinguishable from zero (`r round(100 * share_sig["contig"])` percent of years). Neighbours' records do not predict a state's record once its own traits are held fixed. In the contiguity matrix each state has about three land neighbours on average, and `r n_isol` island or isolated states have none. With the lagged outcome added, contiguity shows a significant disturbance parameter ($\hat\lambda$ = `r f2(sens_df$lam[7])`) but no network effect. Neighbours share year-to-year shocks, such as a regional conflict, without their scores driving each other.
+- **Lagged outcome.** Adding last year's score asks whether partners predict *changes* in a state's record. The IGO effect `r ifelse(sens_df$rho[6] - 1.96 * sens_df$rho_se[6] > 0, "stays positive but shrinks", "shrinks and is no longer distinguishable from zero")` ($\hat\rho$ = `r f2(sens_df$rho[6])`, SE `r f2(sens_df$rho_se[6])`). Much of the cross-sectional association reflects stable differences between groups of states, not year-to-year transmission.
+
+So the network inference depends on the weight matrix. There is an association with close IGO partners and with Greenhill's own weighting, though it is often not significant year by year, and none with neighbours.
+
+# Split-halves test
+
+**Method.** Following Uppala and Desmarais (2023) and Fyfe and Desmarais (2024), I split the panel of states at random into two halves, A and B. For each year I compute the mean outcome of each half. I then regress the mean of A at $t$ on the means of A and B at $t-1$, and do the same for B. The contagion signal for a split is the average of the two cross-half coefficients. I repeat this over `r N_SPLIT` random splits. The estimate is the mean signal, and the two-sided p-value is twice the smaller share of signals above or below zero.
+
+The test does not use the observed network. Random halves contain real ties that cross between them, so lagged outcomes in one half predict the other half only if contagion exists. Homophily cannot produce that pattern, because random halves are, on average, equally similar to each other.
+
+```{r sh}
+## ---- Split-halves test ------------------------------------------------------
+sh_test <- function(Y, nsplit = N_SPLIT, diff = FALSE, seed = 123) {
+  set.seed(seed)
+  if (diff) Y <- t(apply(Y, 1, diff))
+  n <- nrow(Y); sig <- numeric(nsplit)
+  for (s in seq_len(nsplit)) {
+    a  <- sample(n, floor(n / 2))
+    mA <- colMeans(Y[a, , drop = FALSE], na.rm = TRUE)
+    mB <- colMeans(Y[-a, , drop = FALSE], na.rm = TRUE)
+    k  <- length(mA)
+    bA <- coef(lm(mA[-1] ~ mA[-k] + mB[-k]))[3]   # B(t-1) -> A(t), given A(t-1)
+    bB <- coef(lm(mB[-1] ~ mB[-k] + mA[-k]))[3]   # A(t-1) -> B(t), given B(t-1)
+    sig[s] <- (bA + bB) / 2
+  }
+  list(signal = sig, est = mean(sig), p = 2 * min(mean(sig > 0), mean(sig < 0)),
+       lo = unname(quantile(sig, .025)), hi = unname(quantile(sig, .975)))
+}
+sh_bal  <- sh_test(Ybal)
+sh_diff <- sh_test(Ybal, diff = TRUE)
+sh_20   <- sh_test(Y20)
+
+## ---- Stationarity: Dickey-Fuller regression on the yearly mean -------------
+m  <- colMeans(Ybal); dy <- diff(m); k <- length(dy)
+df_fit <- summary(lm(dy[-1] ~ m[2:k] + dy[-k]))$coefficients
+df_t <- df_fit[2, 3]
+
+sh_tab <- data.frame(
+  Panel = c(sprintf("Balanced, levels (%d states, 1981-2004)", nrow(Ybal)),
+            sprintf("Balanced, first differences (%d states)", nrow(Ybal)),
+            sprintf("States with 20+ years, levels (%d states)", nrow(Y20))),
+  Estimate = f3(c(sh_bal$est, sh_diff$est, sh_20$est)),
+  `Middle 95 percent of splits` = sprintf("[%s, %s]", f3(c(sh_bal$lo, sh_diff$lo, sh_20$lo)),
+                                    f3(c(sh_bal$hi, sh_diff$hi, sh_20$hi))),
+  `Share > 0` = f2(c(mean(sh_bal$signal > 0), mean(sh_diff$signal > 0), mean(sh_20$signal > 0))),
+  p = f3(c(sh_bal$p, sh_diff$p, sh_20$p)), check.names = FALSE)
+kab(sh_tab, sprintf("Split-halves test (%d random splits)", N_SPLIT), "lrrrr")
+```
+
+```{r fig-sh, fig.width = 6.5, fig.height = 3.2, fig.cap = "Distribution of the contagion signal across random splits (balanced panel, levels). The dashed line marks zero; the red line marks the mean signal."}
+par(mar = c(4, 4, 1, 1))
+h <- hist(sh_bal$signal, breaks = 40, col = "grey80", border = "white",
+          xlab = "Contagion signal (cross-half coefficient)", main = "")
+abline(v = 0, lty = 2); abline(v = sh_bal$est, col = "firebrick", lwd = 2)
+```
+
+**Stationarity.** Uppala and Desmarais recommend checking that the series is stationary. In a Dickey-Fuller regression on the yearly mean, the coefficient on the lagged level has $t$ = `r f2(df_t)`. The 5 percent critical value for a series this short with a constant is about $-3.0$, so the levels are close to the stationarity threshold. Running the test on first differences removes this concern.
+
+**Results.** The split-halves test finds no contagion. The mean signal is `r f3(sh_bal$est)` (`r pf(sh_bal$p)`), and only `r round(100 * mean(sh_bal$signal > 0))` percent of splits give a positive signal. The result is the same on first differences (`r pf(sh_diff$p)`) and in the larger, unbalanced panel (`r pf(sh_20$p)`).
+
+How to read the numbers: the signal is a regression coefficient. A value of `r f3(sh_bal$est)` means that when one half's average score rises by one point, the other half's average next year changes by `r f3(sh_bal$est)` points, holding its own past average fixed. That is essentially zero. The signals from individual splits range from `r f2(sh_bal$lo)` to `r f2(sh_bal$hi)` (middle 95 percent), and they are centred on zero (Figure 4). Positive and negative values are about equally common, which is what we would expect if past scores in one group carry no information about future scores in the other.
+
+**What this does and does not show.**
+
+- **Different targets.** The network models estimate a contemporaneous association through one chosen network, conditional on covariates. The split-halves test asks a broader question: does any state's past outcome predict any other state's future outcome? It needs no network and no covariates, but it only detects contagion strong enough to move the averages of random halves. The two results therefore do not contradict each other. The network models find that states look like their close IGO partners in the same year. The split-halves test finds no sign that a change in some states is followed by a change in others the next year.
+- **Failure to reject is not evidence of no contagion.** It can mean contagion is absent, or that it is too weak or too local to show up in half-averages over `r length(yrs) - 1` year-to-year transitions. Influence that runs only among a state's ten closest partners is spread thin when averaged over about `r floor(nrow(Ybal)/2)` states. The series is also short. Fyfe and Desmarais (2024), drawing on the simulations in Uppala and Desmarais (2023), treat ten periods as the minimum for reasonable power, and more periods add power. Twenty-four periods are enough to run the test but not enough to detect small effects. Each split rests on a regression with only `r length(yrs) - 1` observations, which is why individual signals vary as much as they do.
+- **A rejection would have been strong evidence.** Because the test does not condition on the network, a significant result could not be explained by homophily or by unmeasured traits that drive tie formation. That is the evidence these data do not provide.
+
+# An experiment with interference
+
+**Setting.** The same population: states in the IGO network, with physical integrity rights as the outcome.
+
+**Treatment.** A human-rights monitoring and engagement program run through an IGO secretariat, for example a United Nations or regional body. Treated states receive a year of intensive engagement: technical assistance to national human-rights institutions, a published monitoring report, and meetings with the secretariat. Control states receive the standard engagement that all members already get.
+
+**Assignment.** I would use a two-stage (saturation) design.
+
+1. **Form clusters.** Detect communities in the shared-IGO network, so that states in the same cluster are each other's closest institutional partners.
+2. **Randomize the saturation.** Randomly give each cluster a high (60 percent) or low (20 percent) treatment rate.
+3. **Randomize states.** Within each cluster, randomly treat states at that rate. Draw separately within regions inside each cluster, so treated states are not concentrated in one part of the world.
+
+A simple lottery over all states would not work well. Each state has many IGO partners, so with a single treatment rate nearly every state would end up with a similar share of treated partners. Varying the rate across clusters creates states whose partners are mostly treated and states whose partners are mostly untreated. That contrast is what the spillover estimate needs. Before treatment, I would pre-register the design and simulate the assignment many times to record each state's probability of landing in each exposure condition.
+
+**Outcome.** The physical integrity score one and two years after treatment. Event-based measures from monitoring reports could serve as a faster outcome.
+
+**Exposure mapping.** Each state $i$ has a direct treatment $Z_i \in \{0,1\}$ and a network exposure $E_i = \sum_j W_{ij} Z_j$: the share of its `r K_IGO` strongest IGO partners that are treated (row-normalized $W$ as in Section 3). For estimation, I would code exposure as high or low at a pre-registered cut-off, giving four conditions: $(Z_i, E_i) \in \{(0,\text{low}), (0,\text{high}), (1,\text{low}), (1,\text{high})\}$. Contiguity exposure can be added as a second mapping to test whether spillovers run through geography instead.
+
+**Estimands.**
+
+- **Direct effect:** $\tau_D = E[Y_i(1, \text{low}) - Y_i(0, \text{low})]$, the effect of a state's own treatment when few partners are treated.
+- **Spillover effect:** $\tau_S = E[Y_i(0, \text{high}) - Y_i(0, \text{low})]$, the effect of having treated partners on an untreated state. This is the experimental counterpart of influence.
+- **Total effect:** $E[Y_i(1, \text{high}) - Y_i(0, \text{low})]$.
+
+**Estimation and testing.** Exposure probabilities differ across states: a state with many IGO partners is more likely to have many treated partners. So I would estimate each contrast with Horvitz–Thompson or Hájek estimators that weight by the inverse probability of each state's observed exposure condition (Aronow and Samii 2017). For testing, I would use randomization inference, re-running the assignment procedure thousands of times under the sharp null of no spillover, following Bowers, Fredrickson and Panagopoulos (2013) and Coppock (2014). Because randomization breaks the link between ties and unmeasured traits, a spillover estimate here would not suffer the homophily confound in Figure 2.
+
+**Reading the results.** Suppose the spillover estimate were 0.3 points. That would mean an untreated state whose close partners were mostly treated improved by 0.3 points on the 0–8 index, relative to an untreated state whose partners were mostly untreated. Because the program was randomized, that difference could not come from states choosing similar partners. It would be direct evidence of influence through IGO ties. A direct effect with no spillover would mean the program works for the states that receive it but does not travel through the network.
+
+**Limits.** With fewer than 200 states, power for spillovers will be low. IGO ties overlap so much that clean low-exposure states are hard to create, which is why the saturation design matters. Treatment could also change the network itself, for example if treated states join new IGOs; measuring the network before treatment and fixing $W$ handles this.
+
+# Conclusions: robustness and causal claims
+
+- **Network models.** Human-rights records are associated with those of a state's closest IGO partners, net of democracy, income, trade, war and durability. The association is positive for 5, 10 and 20 partners, but significant in only about half of the years from 1982 to 1998. It does not appear for land neighbours. With Greenhill's own weighting it is positive in every year and larger, but less precise, and the disturbances model cannot be estimated. The inference is not robust to the choice of network.
+- **Influence or homophily?** The disturbances model fits at least as well as the effects model, and the association weakens once past records are controlled. Both patterns fit states sorting into IGOs with similar states as well as they fit influence.
+- **Split-halves test.** It finds no contagion over 24 years. That does not rule out contagion, but it means there is no assumption-light evidence for it in these data.
+- **Comparison with the original paper.** Greenhill concludes that IGO membership spreads human-rights norms. The reanalysis here agrees that records are related across IGO partners. Using his own measure as a weight matrix, the network association is positive in every year, which is consistent with his finding. It does not find evidence that this relation is causal. His measure also varies too little across states to separate influence from correlated shocks.
+- **What the data support.** The data support a descriptive claim: states' human-rights records cluster among IGO partners. They do not support the causal claim that IGO partners' records improve a state's own record. Unmeasured traits that drive both IGO membership and human rights (Section 2) remain the leading alternative explanation. A design with randomized exposure, like the one in Section 5, would be needed to separate influence from selection.
+
+# Reproducibility
+
+**Two parts.** The analysis lives in `problemset3.Rmd`, which produces every number, table and figure. The write-up was then compiled in Overleaf from the LaTeX source that R Markdown generates (`main.tex` with a `figures/` folder). To reproduce the results, knit the `.Rmd`.
+
+**Files.** The code folder contains the `.Rmd` and a `data/` folder with three files:
+
+1. `greenhill_isq_2010.csv`: Greenhill's replication dataset ("Greenhill ISQ Replication dataset.csv" from Dataverse, renamed).
+2. `state_year_formatv3.csv`: COW IGO v3 country-year file, from `state_year_formatv3.zip` at <https://correlatesofwar.org/data-sets/IGOs/>.
+3. `contdird.csv`: COW Direct Contiguity v3.2 directed dyad-year file, from <https://correlatesofwar.org/data-sets/direct-contiguity/>.
+
+**To run.** Install R packages `sna` and `countrycode` (plus `rmarkdown`, `knitr` and a LaTeX distribution such as TinyTeX). Open the `.Rmd` in RStudio with the knit directory set to the document directory, and knit. Every random step uses seed 123. Knitting takes a few minutes; results are cached after the first run.
+
+```{r session, results = "asis", cache = FALSE}
+pk <- c("sna", "countrycode")
+cat(sprintf("Run with %s; %s.", R.version.string,
+            paste(sprintf("%s %s", pk, sapply(pk, function(p) as.character(packageVersion(p)))),
+                  collapse = ", ")))
+```
+
+# References
+
+Aronow, Peter M., and Cyrus Samii. 2017. "Estimating Average Causal Effects under General Interference, with Application to a Social Network Experiment." *Annals of Applied Statistics* 11(4): 1912–1947.
+
+Bowers, Jake, Mark M. Fredrickson, and Costas Panagopoulos. 2013. "Reasoning about Interference between Units: A General Framework." *Political Analysis* 21(1): 97–124.
+
+Coppock, Alexander. 2014. "Information Spillovers: Another Look at Experimental Estimates of Legislator Responsiveness." *Journal of Experimental Political Science* 1(2): 159–169.
+
+Fyfe, Rebekah, and Bruce Desmarais. 2024. "Causal Evidence for Theories of Contagious Civil Unrest." *International Studies Quarterly* 68(4): sqae124.
+
+Greenhill, Brian. 2010. "The Company You Keep: International Socialization and the Diffusion of Human Rights Norms." *International Studies Quarterly* 54(1): 127–145.
+
+Pevehouse, Jon C. W., Timothy Nordstrom, Roseanne W. McManus, and Anne Spencer Jamison. 2020. "Tracking Organizations in the World: The Correlates of War IGO Version 3.0 Datasets." *Journal of Peace Research* 57(3): 492–503.
+
+Shalizi, Cosma Rohilla, and Andrew C. Thomas. 2011. "Homophily and Contagion Are Generically Confounded in Observational Social Network Studies." *Sociological Methods & Research* 40(2): 211–239.
+
+Stinnett, Douglas M., Jaroslav Tir, Philip Schafer, Paul F. Diehl, and Charles Gochman. 2002. "The Correlates of War Project Direct Contiguity Data, Version 3." *Conflict Management and Peace Science* 19(2): 58–66.
+
+Uppala, Medha, and Bruce A. Desmarais. 2023. "Contagion, Confounding, and Causality: Confronting the Three C's of Observational Political Networks Research." *Political Analysis* 31(3): 472–479.
